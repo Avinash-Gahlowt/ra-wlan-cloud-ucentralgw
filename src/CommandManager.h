@@ -86,6 +86,9 @@ namespace OpenWifi {
 				std::chrono::high_resolution_clock::now();
 			std::shared_ptr<promise_type_t> rpc_entry;
 			bool Deferred = false;
+			// A response or timeout has claimed this request and is finalizing it
+			// outside LocalMutex_. The request remains visible to busy checks.
+			bool Processing = false;
 		};
 
 		struct RPCResponse {

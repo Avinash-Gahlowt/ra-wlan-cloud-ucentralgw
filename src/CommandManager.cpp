@@ -12,6 +12,7 @@
 //
 
 #include <algorithm>
+#include <vector>
 
 #include "Poco/JSON/Parser.h"
 #include "Poco/URI.h"
@@ -49,44 +50,60 @@ namespace OpenWifi {
 						if (ID > 1) {
 							poco_debug(Logger(), fmt::format("({}): Processing {} response.",
 															 SerialNumberStr, ID));
-							std::lock_guard Lock(LocalMutex_);
-							auto RPC = OutStandingRequests_.find(ID);
-							if (RPC == OutStandingRequests_.end()) {
+							CommandInfo Command;
+							{
+								std::lock_guard Lock(LocalMutex_);
+								auto RPC = OutStandingRequests_.find(ID);
+								if (RPC == OutStandingRequests_.end()) {
 								poco_debug(Logger(), fmt::format("({}): RPC {} cannot be found.",
 																 SerialNumberStr, ID));
-							} else if (RPC->second.SerialNumber != Resp->SerialNumber_) {
+								} else if (RPC->second.SerialNumber != Resp->SerialNumber_) {
 								poco_debug(
 									Logger(),
 									fmt::format("({}): RPC {} serial number mismatch {}!={}.",
 												SerialNumberStr, ID, RPC->second.SerialNumber,
 												Resp->SerialNumber_));
-							} else {
-								std::shared_ptr<promise_type_t> TmpRpcEntry;
+								} else if (RPC->second.Processing) {
+									poco_debug(Logger(), fmt::format("({}): RPC {} is already processing.", SerialNumberStr, ID));
+								} else {
+									RPC->second.Processing = true;
+									Command = RPC->second;
+								}
+							}
+							if (Command.Id != 0) {
+								try {
 								std::chrono::duration<double, std::milli> rpc_execution_time =
 									std::chrono::high_resolution_clock::now() -
-									RPC->second.submitted;
+									Command.submitted;
 								poco_debug(Logger(),
 										   fmt::format("({}): Received RPC answer {}. Command={}",
 													   SerialNumberStr, ID,
-													   APCommands::to_string(RPC->second.Command)));
-								if (RPC->second.Command == APCommands::Commands::script) {
-									CompleteScriptCommand(RPC->second, Payload, rpc_execution_time);
-								} else if (RPC->second.Command == APCommands::Commands::telemetry) {
-									CompleteTelemetryCommand(RPC->second, Payload,
+												   APCommands::to_string(Command.Command)));
+								if (Command.Command == APCommands::Commands::script) {
+									CompleteScriptCommand(Command, Payload, rpc_execution_time);
+								} else if (Command.Command == APCommands::Commands::telemetry) {
+									CompleteTelemetryCommand(Command, Payload,
 															 rpc_execution_time);
-								} else if (RPC->second.Command == APCommands::Commands::configure) {
-									CompleteConfigureCommand(RPC->second, Payload,
+								} else if (Command.Command == APCommands::Commands::configure) {
+									CompleteConfigureCommand(Command, Payload,
 															 rpc_execution_time);
 								} else {
-									StorageService()->CommandCompleted(RPC->second.UUID, Payload,
+									StorageService()->CommandCompleted(Command.UUID, Payload,
 																	   rpc_execution_time, true);
-									if (RPC->second.rpc_entry) {
-										TmpRpcEntry = RPC->second.rpc_entry;
-									}
-									RPC->second.State = 0;
-									OutStandingRequests_.erase(ID);
-									if (TmpRpcEntry != nullptr)
-										TmpRpcEntry->set_value(Payload);
+									Command.State = 0;
+									if (Command.rpc_entry) Command.rpc_entry->set_value(Payload);
+								}
+								std::lock_guard Lock(LocalMutex_);
+								auto RPC = OutStandingRequests_.find(ID);
+								if (RPC != OutStandingRequests_.end() && RPC->second.Processing) {
+									if (Command.State == 0) OutStandingRequests_.erase(RPC);
+									else { RPC->second.State = Command.State; RPC->second.Processing = false; }
+								}
+								} catch (...) {
+									std::lock_guard Lock(LocalMutex_);
+									auto RPC = OutStandingRequests_.find(ID);
+									if (RPC != OutStandingRequests_.end()) RPC->second.Processing = false;
+									throw;
 								}
 							}
 						}
@@ -113,8 +130,6 @@ namespace OpenWifi {
 			TmpRpcEntry = Command.rpc_entry;
 		}
 		Command.State = 0;
-
-		OutStandingRequests_.erase(Command.Id);
 		if (TmpRpcEntry != nullptr)
 			TmpRpcEntry->set_value(Payload);
 		return true;
@@ -140,7 +155,7 @@ namespace OpenWifi {
 			}
 		}
 
-		OutStandingRequests_.erase(Command.Id);
+		Command.State = 0;
 		if (Reply) {
 			Reply->set_value(Payload);
 		}
@@ -188,9 +203,6 @@ namespace OpenWifi {
 			Command.State = 0;
 		}
 
-		if (Command.State == 0) {
-			OutStandingRequests_.erase(Command.Id);
-		}
 		if (Reply && TmpRpcEntry != nullptr)
 			TmpRpcEntry->set_value(Payload);
 
@@ -239,31 +251,49 @@ namespace OpenWifi {
 	}
 
 	void CommandManager::onJanitorTimer([[maybe_unused]] Poco::Timer &timer) {
-		std::lock_guard Lock(LocalMutex_);
 		Utils::SetThreadName("cmd:janitor");
 		Poco::Logger &MyLogger = Poco::Logger::get("CMD-MGR-JANITOR");
 		std::string TimeOutError("No response.");
 
 		auto now = std::chrono::high_resolution_clock::now();
-		for (auto request = OutStandingRequests_.begin(); request != OutStandingRequests_.end();) {
-			std::chrono::duration<double, std::milli> delta = now - request->second.submitted;
-			if (delta > 10min) {
-				MyLogger.debug(fmt::format("{}: Command={} for {} Timed out.", request->second.UUID,
-										   APCommands::to_string(request->second.Command),
-										   Utils::IntToSerialNumber(request->second.SerialNumber)));
-				if ((request->second.Command == APCommands::Commands::script &&
-					 request->second.Deferred) ||
-					(request->second.Command == APCommands::Commands::trace)) {
-					StorageService()->CancelWaitFile(request->second.UUID, TimeOutError);
+		std::vector<CommandInfo> Expired;
+		std::size_t OutstandingCount = 0;
+		{
+			std::lock_guard Lock(LocalMutex_);
+			for (auto &[Id, Request] : OutStandingRequests_) {
+				std::chrono::duration<double, std::milli> delta = now - Request.submitted;
+				if (!Request.Processing && delta > 10min) {
+					Request.Processing = true;
+					Expired.push_back(Request);
 				}
-				StorageService()->SetCommandTimedOut(request->second.UUID);
-				request = OutStandingRequests_.erase(request);
-			} else {
-				++request;
 			}
+			OutstandingCount = OutStandingRequests_.size();
+		}
+		// StorageService APIs take mutable string references; use a local copy so
+		// the captured command snapshot remains unchanged.
+		for (auto Request : Expired) {
+			MyLogger.debug(fmt::format("{}: Command={} for {} Timed out.", Request.UUID,
+								   APCommands::to_string(Request.Command),
+								   Utils::IntToSerialNumber(Request.SerialNumber)));
+			try {
+				if ((Request.Command == APCommands::Commands::script && Request.Deferred) ||
+					(Request.Command == APCommands::Commands::trace)) {
+					StorageService()->CancelWaitFile(Request.UUID, TimeOutError);
+				}
+				StorageService()->SetCommandTimedOut(Request.UUID);
+			} catch (...) {
+				std::lock_guard Lock(LocalMutex_);
+				auto Current = OutStandingRequests_.find(Request.Id);
+				if (Current != OutStandingRequests_.end()) Current->second.Processing = false;
+				throw;
+			}
+			std::lock_guard Lock(LocalMutex_);
+			auto Current = OutStandingRequests_.find(Request.Id);
+			if (Current != OutStandingRequests_.end() && Current->second.Processing)
+				OutStandingRequests_.erase(Current);
 		}
 		poco_information(MyLogger,
-						 fmt::format("Outstanding-requests {}", OutStandingRequests_.size()));
+						 fmt::format("Outstanding-requests {}", OutstandingCount - Expired.size()));
 	}
 
 	bool CommandManager::IsCommandRunning(const std::string &C) {
